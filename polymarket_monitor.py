@@ -13,6 +13,9 @@ Polymarket 胜率监测器
   * 按 比赛事件 slug / 市场 slug / Polymarket 网址 / 关键词搜索 定位目标
   * 定时轮询各结果 token 的 bid/ask,取中间价作为胜率
   * 概率变化超过阈值时,在终端打出带时间戳的告警(涨绿跌红)
+  * 二选一(两支队伍)的胜负市场两结果互补,只显示第一个结果,告警/CSV 同理
+  * --lol-stats 可选:同时显示 LOL 比赛实时数据(进行时间/击杀/金币/塔/龙/CS),
+    数据来自 Riot 官方公开直播接口 + 官网赛程页,全程无需 API key
   * 可选 --csv 记录完整历史、--webhook 推送告警(通用 JSON POST)
   * 仅依赖 Python3 标准库,无需 pip 安装任何东西
 
@@ -26,6 +29,15 @@ Polymarket 胜率监测器
   # 自动监测当天 esports 分类下的 LOL 比赛(胜负率实时变化)
   python3 polymarket_monitor.py --lol-today
   python3 polymarket_monitor.py --lol-today --date 2026-08-14 --threshold 2 --csv lol_hist.csv
+
+  # 只监测指定局/系列的胜率(--game 可逗号分隔或重复)
+  python3 polymarket_monitor.py --lol-today --game series   # 只看系列总胜率
+  python3 polymarket_monitor.py --lol-today --game 1        # 只看 Game 1 胜率
+  python3 polymarket_monitor.py --lol-today --game 1,2      # 只看 Game 1/2
+
+  # 同时显示比赛实时数据(进行时间/击杀/金币/塔/龙/CS,来自 Riot 公开直播接口)
+  python3 polymarket_monitor.py --lol-today --lol-stats
+  python3 polymarket_monitor.py --event lol-wb-nip-2026-08-13 --game 1 --lol-stats
 """
 
 import argparse
@@ -50,6 +62,15 @@ TIMEOUT = 15
 POLL_DELAY = 0.05              # 单次轮询内请求间的间隔,避免触发限流
 # LOL 在 Gamma sports 里的系列 id(slug: league-of-legends,属于 esports 分类)
 LOL_SERIES_ID = 10311
+
+# ---- LOL 实时比赛数据(Riot 官方公开接口,无需 API key) ----
+# 官网赛程页是服务端渲染的 Next.js,内嵌完整赛程 JSON(含 Riot gameId),
+# 直接抓 HTML 即可,不需要 x-api-key(该 key 现为服务端持有,已无法从网页获取)。
+LOL_ESPORT_URL = "https://lolesports.com/schedule"
+LIVESTATS_BASE = "https://feed.lolesports.com/livestats/v1/window"
+BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+LOL_SCHED_REFRESH = 120  # 赛程页抓取间隔(秒),比轮询慢,捕捉比赛开/合局状态
 
 
 # --------------------------------------------------------------------------- #
@@ -127,9 +148,14 @@ def url_to_target(url):
     raise ValueError(f"无法从网址中识别目标: {url}")
 
 
+def fetch_event(event_slug):
+    """拉取一个比赛事件的完整 JSON。"""
+    return http_get_json(f"{GAMMA_BASE}/events/slug/{event_slug}")
+
+
 def fetch_event_markets(event_slug):
     """拉取一个比赛事件下的全部市场(只保留 active 且未结算的)。"""
-    data = http_get_json(f"{GAMMA_BASE}/events/slug/{event_slug}")
+    data = fetch_event(event_slug)
     markets = data.get("markets", []) or []
     markets = [m for m in markets
                if m.get("active") and not m.get("closed")]
@@ -212,6 +238,47 @@ def is_winner_market(m):
     return not any(k in ql for k in DETAIL_KW)
 
 
+# 单局胜负市场的题目标识(Game N Winner / Winner of Game N),slug 形如 ...-gameN
+GAME_WIN_RES = [
+    re.compile(r"game\s*(\d+)\s*winner", re.IGNORECASE),
+    re.compile(r"winner\s+of\s+game\s*(\d+)", re.IGNORECASE),
+]
+
+
+def market_game_number(m):
+    """单局胜负市场返回局数(1/2/3...),系列胜负返回 None。"""
+    q = m.get("question") or ""
+    for rx in GAME_WIN_RES:
+        mm = rx.search(q)
+        if mm:
+            return int(mm.group(1))
+    sm = re.search(r"-game(\d+)$", m.get("slug") or "")
+    if sm:
+        return int(sm.group(1))
+    return None
+
+
+def build_want(args):
+    """构造市场过滤器。
+
+    默认只保留胜负类市场(--all-markets 时保留全部);
+    指定 --game 时只保留对应局(或系列)的胜负市场。
+    """
+    games = getattr(args, "game", None)
+    if games:
+        want_series = any(g == "series" for g in games)
+        want_nums = [g for g in games if isinstance(g, int)]
+
+        def want(m):
+            if not is_winner_market(m):
+                return False
+            n = market_game_number(m)
+            return (want_series and n is None) or n in want_nums
+        return want
+    return (lambda m: True) if getattr(args, "all_markets", False) \
+        else is_winner_market
+
+
 def add_market(markets, seen, m):
     if m and m.get("slug") and m["slug"] not in seen and m.get("active") and not m.get("closed"):
         seen.add(m["slug"])
@@ -251,11 +318,15 @@ def refresh_markets(args):
     """按记录下来的来源重新拉取市场(轮询时刷新,不会再次交互)。
     会自动纳入当天新开盘的 LOL 比赛。"""
     markets, seen = [], set()
-    # 事件类目标默认只监测系列与各单局胜负;--all-markets 时才纳入一血/击杀等细节
-    want = (lambda m: True) if getattr(args, "all_markets", False) \
-        else is_winner_market
+    # 事件类目标默认只监测系列与各单局胜负;--game 时只监测指定局/系列;--all-markets 才纳入一血/击杀等细节
+    want = build_want(args)
+    # 记录本次监测涉及的所有 LOL 事件(--lol-stats 时用于抓取比赛实时数据)
+    lol_events = []
     for slug in args.resolved_events:
-        for m in fetch_event_markets(slug):
+        ev = fetch_event(slug)
+        if slug.startswith("lol-") or (ev.get("title") or "").startswith("LoL"):
+            lol_events.append(ev)
+        for m in (ev.get("markets") or []):
             if want(m):
                 add_market(markets, seen, m)
     for slug in args.resolved_slugs:
@@ -265,9 +336,11 @@ def refresh_markets(args):
             if (getattr(args, "lol_leagues", None)
                     and not league_matches(ev.get("title"), args.lol_leagues)):
                 continue
+            lol_events.append(ev)
             for m in (ev.get("markets") or []):
                 if want(m):
                     add_market(markets, seen, m)
+    args.lol_events = lol_events
     return markets
 
 
@@ -356,6 +429,17 @@ def market_probabilities(market, mid_map, args):
     return result
 
 
+def display_probs(market, probs):
+    """决定展示哪些结果。
+
+    二选一(两支队伍/两个互斥结果)的胜负市场,两结果互补,
+    只保留第一个结果即可(另一支的概率 = 100% - 该值)。
+    """
+    if len(probs) == 2:
+        return probs[:1]
+    return probs
+
+
 # --------------------------------------------------------------------------- #
 # 输出与告警
 # --------------------------------------------------------------------------- #
@@ -388,6 +472,193 @@ def alert_line(ts, mkt, outcome, old, new, colored=True):
 def summary_line(ts, mkt, probs, colored=True):
     parts = [f"{o}: {fmt_prob(p)}" for o, p in probs]
     print(f"[{ts}] {mkt} | {' | '.join(parts)}")
+
+
+# --------------------------------------------------------------------------- #
+# LOL 实时比赛数据(Riot livestats + 官网赛程页,全程无需 API key)
+# --------------------------------------------------------------------------- #
+
+def fetch_schedule_html():
+    """抓取官网赛程页 HTML(服务端渲染,内嵌完整赛程 JSON,含 Riot gameId)。"""
+    req = urllib.request.Request(LOL_ESPORT_URL,
+                                 headers={"User-Agent": BROWSER_UA})
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        return resp.read().decode("utf-8", "ignore")
+
+
+def parse_schedule(html):
+    """从赛程页 HTML 解析出:比赛列表 + teamId -> 队伍名 映射。"""
+    matches, team_map = [], {}
+    for blk in re.findall(r'"__typename":"EventMatch".{0,40000}?"streams"',
+                          html, re.S):
+        mm = re.search(r'"__typename":"Match","id":"(\d+)","state":"(\w+)"', blk)
+        mt = re.search(r'"startTime":"([^"]+)"', blk)
+        teams = []
+        arr = re.search(r'"matchTeams":\[(.*?)\]', blk, re.S)
+        if arr:
+            # 把 matchTeams 数组按 "MatchTeam" 标记切开,逐个解析两支队伍
+            for part in arr.group(1).split('"__typename":"MatchTeam"')[1:]:
+                head = part[:900]
+                tm = re.search(r'"id":"(\d+):(\d+)"', head)
+                nm = re.search(r'"name":"([^"]+)"', head)
+                if tm and nm:
+                    tid = tm.group(2)
+                    cd = re.search(r'"code":"([A-Z0-9]{2,5})"', head)
+                    teams.append({"teamId": tid, "name": nm.group(1),
+                                  "code": cd.group(1) if cd else ""})
+                    team_map.setdefault(tid, nm.group(1))
+        games = [{"number": int(n), "id": g, "state": s}
+                 for g, s, n in re.findall(
+                     r'"__typename":"Game","id":"(\d+)","state":"(\w+)","number":(\d+)',
+                     blk)]
+        if mm and teams and games:
+            matches.append({"id": mm.group(1), "state": mm.group(2),
+                            "startTime": mt.group(1) if mt else "",
+                            "teams": teams, "games": games})
+    return matches, team_map
+
+
+def refresh_lol_schedule(args):
+    """定时抓取并缓存赛程(默认每 120s),返回 (matches, team_map)。"""
+    now = time.monotonic()
+    if (getattr(args, "lol_schedule", None) is not None
+            and now - getattr(args, "lol_sched_at", 0) < LOL_SCHED_REFRESH):
+        return args.lol_schedule, args.lol_team_map
+    try:
+        matches, team_map = parse_schedule(fetch_schedule_html())
+        args.lol_schedule, args.lol_team_map = matches, team_map
+        args.lol_sched_at = time.monotonic()
+    except Exception as e:  # noqa: BLE001
+        if not getattr(args, "lol_sched_warned", False):
+            print(f"[{now_str()}] [警告] 抓取 lolesports 赛程失败({e}),"
+                  f"LOL 实时数据暂不可用,稍后自动重试")
+            args.lol_sched_warned = True
+    return (getattr(args, "lol_schedule", None) or []), \
+           (getattr(args, "lol_team_map", None) or {})
+
+
+def event_team_names(ev):
+    """从 LOL 事件里取两支队伍名:优先用胜负市场 outcomes,回退解析标题。"""
+    for m in (ev.get("markets") or []):
+        if is_winner_market(m):
+            out = parse_json_field(m, "outcomes") or []
+            if len(out) >= 2:
+                return out[:2]
+    mt = re.match(r"LoL:\s*(.+?)\s+vs\s+(.+?)\s*\(BO", ev.get("title") or "")
+    if mt:
+        return [mt.group(1).strip(), mt.group(2).strip()]
+    return []
+
+
+def norm_team(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def match_schedule(matches, ev):
+    """把 Polymarket LOL 事件按队伍名匹配到官网赛程里的比赛(允许双向包含)。"""
+    names = event_team_names(ev)
+    if len(names) < 2:
+        return None
+    n1, n2 = norm_team(names[0]), norm_team(names[1])
+    for m in matches:
+        if len(m["teams"]) < 2:
+            continue
+        s1, s2 = norm_team(m["teams"][0]["name"]), norm_team(m["teams"][1]["name"])
+        if ((n1 in s1 or s1 in n1) and (n2 in s2 or s2 in n2)) or \
+           ((n1 in s2 or s2 in n1) and (n2 in s1 or s1 in n2)):
+            return m
+    return None
+
+
+def livestats_start():
+    """构造 livestats 的 startingTime:当前 UTC 往前 120s,取整到 10s。"""
+    t = datetime.now(timezone.utc) - timedelta(seconds=120)
+    s = int(t.timestamp())
+    s -= s % 10
+    return datetime.fromtimestamp(s, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def fetch_livestats(game_id, starting_time):
+    """拉取一局比赛的实时数据窗口,返回原始 JSON;失败返回 None。"""
+    url = f"{LIVESTATS_BASE}/{game_id}?startingTime={starting_time}"
+    try:
+        return http_get_json(url, retries=1)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def fmt_game_time(sec):
+    sec = int(sec or 0)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def team_stats_str(team, label):
+    """一队的实时数值:'WBG 11杀 41.2k金 2塔 1大龙 3龙 200CS'。"""
+    if not team:
+        return f"{label} --"
+    kills = team.get("totalKills", 0)
+    gold = (team.get("totalGold") or 0) / 1000.0
+    cs = sum(p.get("creepScore", 0) for p in team.get("participants") or [])
+    dragons = len(team.get("dragons") or [])
+    return (f"{label} {kills}杀 {gold:.1f}k金 {team.get('towers', 0)}塔 "
+            f"{team.get('barons', 0)}大龙 {dragons}龙 {cs}CS")
+
+
+def lol_stats_line(ev, matches, team_map, ts):
+    """返回某 LOL 事件的实时统计显示行;比赛未直播时返回 None。"""
+    m = match_schedule(matches, ev)
+    if not m:
+        return None
+    live = next((g for g in m["games"] if g["state"] == "inProgress"), None)
+    if live is None:
+        live = next((g for g in m["games"] if g["state"] not in ("unstarted", "")),
+                    None)
+    if live is None:
+        return None
+    data = fetch_livestats(live["id"], livestats_start())
+    if not data or not (data.get("frames") or []):
+        return None
+    frame = data["frames"][-1]
+    if frame.get("gameState") in ("finished", "completed"):
+        return None
+    gm = data.get("gameMetadata") or {}
+    blu_id = (gm.get("blueTeamMetadata") or {}).get("esportsTeamId")
+    red_id = (gm.get("redTeamMetadata") or {}).get("esportsTeamId")
+
+    def label(tid, fb):
+        for t in m["teams"]:
+            if t["teamId"] == tid:
+                return t["code"] or t["name"]
+        return team_map.get(tid) or fb
+
+    l1 = label(blu_id, "蓝方")
+    l2 = label(red_id, "红方")
+    codes = " vs ".join((t["code"] or t["name"]) for t in m["teams"][:2])
+    return (f"[{ts}] ⚔ {codes} G{live['number']} "
+            f"直播中 {fmt_game_time(frame.get('gameTime'))} | "
+            f"{team_stats_str(frame.get('blueTeam') or {}, l1)} | "
+            f"{team_stats_str(frame.get('redTeam') or {}, l2)}")
+
+
+def warn_unmatched_lol_events(args, sched):
+    """一次性提示:有些 LOL 事件没在官网赛程页找到,直播数据不可用。"""
+    if not sched:
+        return
+    warned = getattr(args, "lol_unmatched_warned", set())
+    for ev in getattr(args, "lol_events", []):
+        slug = ev.get("slug") or ""
+        if slug in warned:
+            continue
+        if match_schedule(sched, ev) is None:
+            warned.add(slug)
+            name = ev.get("title") or slug
+            if len(name) > 60:
+                name = name[:60] + "…"
+            print(f"[{now_str()}] [提示] 未在官网赛程找到 \"{name}\","
+                  f"--lol-stats 直播数据不可用(可能改期/换对手或不在赛程页)")
+    args.lol_unmatched_warned = warned
 
 
 # --------------------------------------------------------------------------- #
@@ -463,7 +734,7 @@ def run_monitor(markets, args):
             changed_any = False
             for m in markets:
                 mkt = m.get("slug", "?")
-                probs = market_probabilities(m, mid_map, args)
+                probs = display_probs(m, market_probabilities(m, mid_map, args))
                 q = (m.get("question") or mkt)[:60]
 
                 # 首次快照:打汇总,不做告警
@@ -502,9 +773,18 @@ def run_monitor(markets, args):
 
             if init_done and not changed_any and args.verbose:
                 for m in markets:
-                    probs = market_probabilities(m, mid_map, args)
+                    probs = display_probs(m, market_probabilities(m, mid_map, args))
                     summary_line(ts, m["slug"], probs, colored)
             init_done = True
+
+            # --lol-stats:每个轮询输出进行中比赛的实时数据(击杀/金币/资源/时间)
+            if getattr(args, "lol_stats", False):
+                sched, team_map = refresh_lol_schedule(args)
+                warn_unmatched_lol_events(args, sched)
+                for ev in getattr(args, "lol_events", []):
+                    line = lol_stats_line(ev, sched, team_map, ts)
+                    if line:
+                        print(line)
 
             if csv_out:
                 csv_out[0].flush()
@@ -525,6 +805,23 @@ def run_monitor(markets, args):
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
+
+def parse_games(val):
+    """'series,1,2' -> ['series', 1, 2];支持 total 作为 series 的别名。"""
+    out = []
+    for part in val.split(","):
+        p = part.strip().lower()
+        if p in ("series", "total"):
+            out.append("series")
+        elif p.isdigit() and 1 <= int(p) <= 5:
+            out.append(int(p))
+        else:
+            raise argparse.ArgumentTypeError(
+                f"无法识别的 game: {part!r}(支持 series/total 或 1-5)")
+    if not out:
+        raise argparse.ArgumentTypeError("--game 不能为空")
+    return out
+
 
 def main():
     p = argparse.ArgumentParser(
@@ -555,6 +852,15 @@ def main():
     target.add_argument("--all-markets", action="store_true",
                         help="事件类目标(--event/--url/--lol-today)监测全部市场"
                              "(含一血/击杀等细节);默认只监测系列与各单局胜负")
+    target.add_argument("--game", type=parse_games, metavar="GAMES",
+                        help="只监测指定局/系列的胜负市场,逗号分隔或重复指定"
+                             "(series=系列总胜率,或 1-5 表示单局)。"
+                             "如 --game series / --game 1 / --game 1,2。"
+                             "默认监测全部胜负市场")
+    target.add_argument("--lol-stats", action="store_true",
+                        help="配合 LOL 监测,每个轮询显示进行中比赛的实时数据"
+                             "(进行时间/击杀/金币/塔/龙/CS)。数据来自 Riot 官方"
+                             "公开直播接口与官网赛程页,无需 API key")
 
     opt = p.add_argument_group("监测参数")
     opt.add_argument("--interval", type=int, default=DEFAULT_INTERVAL,
